@@ -435,16 +435,16 @@ class BaseTransceiverGateway(ABC):
             self._listen_task = None
 
     async def _handle_connection_lost(self) -> None:
-        was_connected = self.is_connected
         async with self._lock:
-            if not was_connected:
+            if not self.is_connected:
                 return
+            # Report the loss before cleanup. A stuck port close must not hide it.
+            self._enter_disconnected()
+        await self._invoke_callback(self._callbacks.on_disconnected)
+        async with self._lock:
             await self._stop_listen()
             await self._stop_health_check()
             await self._disconnect_device()
-            self._enter_disconnected()
-        if was_connected:
-            await self._invoke_callback(self._callbacks.on_disconnected)
 
     def _on_device_disconnect(self) -> None:
         def _schedule() -> None:
@@ -464,7 +464,12 @@ class BaseTransceiverGateway(ABC):
             if hasattr(result, "__await__"):
                 await result  # type: ignore[misc]
         except (OSError, RuntimeError) as err:
-            _LOGGER.warning("Gateway callback error: %s", err)
+            _LOGGER.warning(
+                "[port=%s transceiver=%s] Gateway callback error: %s",
+                self._device_path,
+                self.transceiver_id,
+                err,
+            )
 
     async def _close_device_quietly(self) -> None:
         with contextlib.suppress(*SERIAL_ERRORS):

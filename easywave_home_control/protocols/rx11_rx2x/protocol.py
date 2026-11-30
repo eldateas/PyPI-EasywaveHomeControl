@@ -653,11 +653,14 @@ class RxModule:
         """Mark the link dead, drop outbound bytes, and notify once.
 
         Call this from the serial handler when the transport has already
-        failed. Outstanding waits must finish locally: a later ``CANCEL_IO``
+        failed. Outstanding waits, including an in-flight ``PING_RCV``, finish
+        locally so the health check returns on its own. A later ``CANCEL_IO``
         or read would touch the closed port.
         """
         self._write_queue.clear()
-        if self._transition_to_error():
+        new_failure = self._transition_to_error()
+        self._fail_open_requests(ErrorCode.ERR_CANCELED)
+        if new_failure:
             self._notify_disconnect()
 
     def _fail_open_requests(self, result: int) -> None:
@@ -681,6 +684,22 @@ class RxModule:
                     req.icp = ICP(handle=req.handle, result=result)
                     req.signal()
             self._req_pending.clear()
+
+    def _log_context(self, **fields: object) -> str:
+        """Return ``[port=… link=…]`` to place in front of a connection log.
+
+        Home Assistant already prints the logger name before the message, so
+        this bracket only adds the port and link state.
+        """
+        if self._hardware_error:
+            link = "dead"
+        elif self._shutdown_requested or not self._connected:
+            link = "down"
+        else:
+            link = "up"
+        parts = [f"port={self.port}", f"link={link}"]
+        parts.extend(f"{key}={value}" for key, value in fields.items())
+        return "[" + " ".join(parts) + "]"
 
     @property
     def is_connected(self) -> bool:
@@ -878,26 +897,46 @@ class RxModule:
         self._connected = False
 
     async def _close_serial(self, *, link_down: bool) -> None:
-        """Close the port. A dead link is aborted and not waited on forever."""
+        """Close the port. A dead link is dropped without ``close()``."""
         serial = self._serial
         self._serial = None
         if serial is None:
             return
         if link_down:
-            abort = getattr(serial, "abort", None)
-            if abort is not None:
-                with contextlib.suppress(*_SERIAL_ERRORS, RuntimeError):
-                    abort()
+            self._drop_dead_serial(serial)
+            return
         try:
-            await asyncio.wait_for(serial.close(), timeout=1.0)
-        except asyncio.TimeoutError:  # builtin TimeoutError only from 3.11
-            _LOGGER.debug("Serial close timed out on a dead link")
-            abort = getattr(serial, "abort", None)
-            if abort is not None:
-                with contextlib.suppress(*_SERIAL_ERRORS, RuntimeError):
-                    abort()
+            await serial.close()
         except _SERIAL_ERRORS as err:
-            _LOGGER.debug("Error closing serial connection: %s", err)
+            _LOGGER.debug(
+                "%s Error closing serial connection: %s", self._log_context(), err
+            )
+
+    @staticmethod
+    def _drop_dead_serial(serial: Any) -> None:
+        """Release a failed port without awaiting ``close()`` or ``wait_closed()``.
+
+        On an ESPHome proxy, ``abort()`` and ``close()`` start a graceful
+        ``api.disconnect()`` and then wait. ``force_disconnect()`` drops the
+        socket synchronously. A local USB port is aborted, which closes the
+        descriptor without waiting for that disconnect.
+        """
+        transport = getattr(serial, "_transport", None)
+        inner = getattr(transport, "_serial", None)
+        api = getattr(inner, "_api", None)
+        force = getattr(api, "force_disconnect", None)
+        if force is not None:
+            with contextlib.suppress(Exception):
+                force()
+            if inner is not None:
+                inner._api = None
+                inner._disconnect_api = False
+            return
+        abort = getattr(serial, "abort", None)
+        if abort is None:
+            return
+        with contextlib.suppress(*_SERIAL_ERRORS, RuntimeError):
+            abort()
 
     def _reset_queues(self):
         """Reset all request queues."""
@@ -1044,7 +1083,17 @@ class RxModule:
         if req.completed:
             return
 
-        _LOGGER.warning("Request '%s' %s - removing from queue", req.req_str, reason)
+        try:
+            result_name = ErrorCode(result).name
+        except ValueError:
+            result_name = str(result)
+        handle = f"0x{req.handle:04x}" if req.handle else "none"
+        _LOGGER.warning(
+            "%s Request '%s' %s",
+            self._log_context(handle=handle, result=result_name),
+            req.req_str,
+            reason,
+        )
         req.cancel = True
         req.icp = ICP(handle=req.handle, result=result)
         req.signal()
@@ -1152,13 +1201,17 @@ class RxModule:
 
             try:
                 if not self._serial.is_open:
-                    _LOGGER.error("Serial port no longer valid (USB disconnected?)")
+                    _LOGGER.error(
+                        "%s Serial port no longer valid", self._log_context()
+                    )
                     self._fail_link()
                     return False
                 await self._serial.write(packet)
             except _SERIAL_ERRORS as e:
                 if not self._shutdown_requested:
-                    _LOGGER.error("Serial error during write: %s", e)
+                    _LOGGER.error(
+                        "%s Serial error during write: %s", self._log_context(), e
+                    )
                     self._fail_link()
                 return False
 
@@ -1167,7 +1220,9 @@ class RxModule:
         try:
             return bool(self._serial and self._serial.is_open)
         except (OSError, ValueError, AttributeError) as e:
-            _LOGGER.warning("Error checking serial port validity: %s", e)
+            _LOGGER.warning(
+                "%s Error checking serial port validity: %s", self._log_context(), e
+            )
             return False
 
     async def _serial_handler(self) -> None:
@@ -1180,9 +1235,7 @@ class RxModule:
             while not self._shutdown_requested:
                 if not self._is_serial_port_valid():
                     if not self._shutdown_requested:
-                        _LOGGER.error(
-                            "Serial port invalid - USB device may have been removed"
-                        )
+                        _LOGGER.error("%s Serial port invalid", self._log_context())
                         self._fail_link()
                     break
 
@@ -1221,7 +1274,11 @@ class RxModule:
                         raise
                     except _SERIAL_ERRORS as e:
                         if not self._shutdown_requested:
-                            _LOGGER.warning("Serial handler read error: %s", e)
+                            _LOGGER.warning(
+                                "%s Serial handler read error: %s",
+                                self._log_context(),
+                                e,
+                            )
                             self._fail_link()
                         break
                     finally:
@@ -1229,9 +1286,7 @@ class RxModule:
 
                     if not data:
                         if not self._shutdown_requested:
-                            _LOGGER.error(
-                                "Serial EOF - USB device may have been removed"
-                            )
+                            _LOGGER.error("%s Serial EOF", self._log_context())
                             self._fail_link()
                         break
 
@@ -1243,7 +1298,9 @@ class RxModule:
             raise
         except _SERIAL_ERRORS as e:
             if not self._shutdown_requested:
-                _LOGGER.warning("Serial handler error: %s", e)
+                _LOGGER.warning(
+                    "%s Serial handler error: %s", self._log_context(), e
+                )
                 self._fail_link()
         finally:
             if read_task is not None and not read_task.done():

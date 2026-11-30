@@ -123,6 +123,43 @@ def test_health_check_disconnects_after_failures(mock_device: MagicMock) -> None
     asyncio.run(run())
 
 
+def test_connection_lost_reports_before_device_close(mock_device: MagicMock) -> None:
+    """The disconnect callback runs before a hanging device close."""
+
+    async def run() -> None:
+        order: list[str] = []
+
+        def on_disconnected() -> None:
+            order.append("callback")
+
+        async def hang_disconnect() -> None:
+            order.append("close")
+            await asyncio.Event().wait()
+
+        mock_device.disconnect = hang_disconnect
+        gateway = EasywaveGateway(
+            GatewayConfig(port="/dev/ttyUSB0", settle_seconds=0, auto_reconnect=False),
+            callbacks=GatewayCallbacks(on_disconnected=on_disconnected),
+        )
+        with patch(
+            "easywave_home_control.gateway.gateway.create_rx_device",
+            return_value=mock_device,
+        ):
+            assert await gateway.connect() is True
+        task = asyncio.create_task(gateway._handle_connection_lost())
+        for _ in range(50):
+            if order:
+                break
+            await asyncio.sleep(0.01)
+        assert order[0] == "callback"
+        assert gateway.state == GatewayConnectionState.DISCONNECTED
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run())
+
+
 def test_ew_send_command_facade(mock_device: MagicMock) -> None:
     async def run() -> None:
         gateway = EasywaveGateway(GatewayConfig(port="/dev/ttyUSB0", settle_seconds=0))

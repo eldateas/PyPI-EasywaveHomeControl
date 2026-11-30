@@ -4,6 +4,11 @@ Pure Python async/await implementation for controlling EASYWAVE radio modules (R
 
 Optimized for **Home Assistant integration** with a non-blocking async API and a **codec layer** for typed telegram/state parsing.
 
+## What's New in 0.4.5
+
+- **Dead link drops the port** — an in-flight health check finishes locally, the gateway reports the loss, and a dead ESPHome proxy is released with `force_disconnect()` instead of `close()`
+- Connection warnings lead with `[port=… link=…]`. The library name stays in the logger name
+
 ## What's New in 0.4.4
 
 - **Transmitter battery** — a real press is push then release. Low battery is a later push `0x80` plus release: `battery_low` only, no second press or release. `TransmitterBatteryTracker` emits `battery_normal` after two later OK telegrams

@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.5] - 2026-11-30
+
+### Fixed
+- **Disconnect during `PING_RCV`** — a failed link completes the in-flight health
+  check locally, before the gateway reports the loss. A dead port is dropped
+  with `force_disconnect()` on an ESPHome proxy, or `abort()` on a local USB
+  port. `close()` and `wait_closed()` are not called, so a proxy that never
+  finishes its graceful disconnect cannot stall the event loop.
+- Connection and request warnings put the port and link state in front of
+  the text, for example `[port=… link=dead]`. The library name stays in the
+  logger name, which Home Assistant already prints before the message.
+
 ## [0.4.4] - 2026-11-23
 
 ### Added
